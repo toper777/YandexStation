@@ -208,17 +208,32 @@ class YandexQuasar(Dispatcher):
         super().__init__()
         self.session = session
         self.household = household
+        self._household_device_ids: set[str] = set()
         self.online_updated = asyncio.Event()
         self.online_updated.set()
 
     def _households(self, houses: list[dict]) -> list[dict]:
-        """Select a single home before discovery and speaker scenario setup."""
+        """Select the home and refresh its membership from a successful snapshot."""
         if self.household is None:
             return houses
         selected = [h for h in houses if h.get("name") == self.household]
         if len(selected) != 1:
+            # Do not keep accepting events if the home is no longer unambiguous.
+            self._household_device_ids.clear()
             raise ValueError("Expected exactly one matching Yandex household")
+
+        # Keep the discovered device objects (including scenario IDs) intact.
+        # State snapshots skip shared households, so use the same scope for pushes.
+        self._household_device_ids = {
+            device["id"]
+            for house in selected
+            if "sharing_info" not in house
+            for device in house["all"]
+        }
         return selected
+
+    def _is_household_device(self, device_id: str) -> bool:
+        return self.household is None or device_id in self._household_device_ids
 
     async def init(self):
         """Основная функция. Возвращает список колонок."""
@@ -519,9 +534,7 @@ class YandexQuasar(Dispatcher):
                 try:
                     resp = json.loads(resp["message"])
                     for device in resp["updated_devices"]:
-                        if self.household is not None and not any(
-                            d["id"] == device["id"] for d in self.devices
-                        ):
+                        if not self._is_household_device(device["id"]):
                             continue
                         self.dispatch_update(device["id"], device)
                 except Exception as e:
@@ -587,6 +600,8 @@ class YandexQuasar(Dispatcher):
                     device = item["value"]
                     # 5. Check if speaker device
                     if "quasar_info" not in device:
+                        continue
+                    if not self._is_household_device(device["id"]):
                         continue
                     device["scenario_name"] = raw["launch"]["name"]
                     self.dispatch_update(device["id"], device)
